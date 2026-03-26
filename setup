@@ -1,0 +1,159 @@
+👉 Dynatrace → AWS Lambda → API Gateway → ServiceNow
+
+This creates:
+
+Lambda (Python handler for incident creation)
+API Gateway (public webhook endpoint for Dynatrace)
+IAM roles
+Environment variables for ServiceNow
+📁 Project Structure
+terraform/
+ ├── main.tf
+ ├── variables.tf
+ ├── outputs.tf
+ └── lambda/
+      └── handler.py
+🧱 main.tf
+provider "aws" {
+  region = var.region
+}
+
+# IAM Role for Lambda
+resource "aws_iam_role" "lambda_role" {
+  name = "lambda_dynatrace_snow_role"
+
+  assume_role_policy = jsonencode({
+    Version = "2012-10-17",
+    Statement = [{
+      Action = "sts:AssumeRole",
+      Effect = "Allow",
+      Principal = {
+        Service = "lambda.amazonaws.com"
+      }
+    }]
+  })
+}
+
+# Attach basic execution policy
+resource "aws_iam_role_policy_attachment" "lambda_basic" {
+  role       = aws_iam_role.lambda_role.name
+  policy_arn = "arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole"
+}
+
+# Lambda Function
+resource "aws_lambda_function" "dynatrace_handler" {
+  function_name = "dynatrace-to-snow"
+  role          = aws_iam_role.lambda_role.arn
+  handler       = "handler.lambda_handler"
+  runtime       = "python3.10"
+
+  filename         = "${path.module}/lambda/lambda.zip"
+  source_code_hash = filebase64sha256("${path.module}/lambda/lambda.zip")
+
+  environment {
+    variables = {
+      SNOW_INSTANCE = var.snow_instance
+      SNOW_USER     = var.snow_user
+      SNOW_PASS     = var.snow_pass
+    }
+  }
+}
+
+# API Gateway
+resource "aws_apigatewayv2_api" "api" {
+  name          = "dynatrace-api"
+  protocol_type = "HTTP"
+}
+
+resource "aws_apigatewayv2_integration" "lambda_integration" {
+  api_id           = aws_apigatewayv2_api.api.id
+  integration_type = "AWS_PROXY"
+  integration_uri  = aws_lambda_function.dynatrace_handler.invoke_arn
+}
+
+resource "aws_apigatewayv2_route" "route" {
+  api_id    = aws_apigatewayv2_api.api.id
+  route_key = "POST /incident"
+  target    = "integrations/${aws_apigatewayv2_integration.lambda_integration.id}"
+}
+
+resource "aws_apigatewayv2_stage" "stage" {
+  api_id      = aws_apigatewayv2_api.api.id
+  name        = "$default"
+  auto_deploy = true
+}
+
+# Permission for API Gateway to invoke Lambda
+resource "aws_lambda_permission" "api_gw" {
+  statement_id  = "AllowExecutionFromAPIGateway"
+  action        = "lambda:InvokeFunction"
+  function_name = aws_lambda_function.dynatrace_handler.function_name
+  principal     = "apigateway.amazonaws.com"
+}
+⚙️ variables.tf
+variable "region" {
+  default = "ap-south-1"
+}
+
+variable "snow_instance" {
+  description = "ServiceNow instance URL"
+}
+
+variable "snow_user" {
+  description = "ServiceNow username"
+}
+
+variable "snow_pass" {
+  description = "ServiceNow password"
+}
+📤 outputs.tf
+output "api_endpoint" {
+  value = aws_apigatewayv2_api.api.api_endpoint
+}
+🐍 Lambda Code (lambda/handler.py)
+import json
+import os
+import urllib3
+
+http = urllib3.PoolManager()
+
+SNOW_INSTANCE = os.environ['SNOW_INSTANCE']
+SNOW_USER = os.environ['SNOW_USER']
+SNOW_PASS = os.environ['SNOW_PASS']
+
+def lambda_handler(event, context):
+    body = json.loads(event['body'])
+
+    payload = {
+        "short_description": body.get("ProblemTitle", "Dynatrace Alert"),
+        "description": f"Problem ID: {body.get('ProblemID')}",
+        "urgency": "2",
+        "impact": "2",
+        "assignment_group": "CloudOps Team"
+    }
+
+    response = http.request(
+        "POST",
+        f"{SNOW_INSTANCE}/api/now/table/incident",
+        body=json.dumps(payload),
+        headers={"Content-Type": "application/json"},
+        retries=False
+    )
+
+    return {
+        "statusCode": 200,
+        "body": json.dumps({"message": "Incident created"})
+    }
+📦 Package Lambda
+cd lambda
+zip lambda.zip handler.py
+🚀 Deploy
+terraform init
+terraform apply
+🔗 Final Output
+
+After deployment:
+
+https://xxxxx.execute-api.ap-south-1.amazonaws.com/incident
+
+👉 Use this URL in Dynatrace Webhook
